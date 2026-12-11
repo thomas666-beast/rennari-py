@@ -1,96 +1,152 @@
+import json
+
+import msgpack
 import pytest
 
-from rennari.protocol import (
+from rennari import (
+    DEFAULT_MAX_BYTES,
+    Frame,
     ProtocolError,
     decode,
     encode,
+    to_int,
     valid_event_name,
+    valid_id,
     valid_namespace_name,
+    valid_offset,
 )
 
 
-def from_hex(s: str) -> bytes:
-    return bytes.fromhex(s)
+@pytest.mark.parametrize("serializer", [None, "msgpack", "json"])
+def test_round_trip(serializer):
+    data = encode(
+        "chat", {"text": "hi", "n": [1, 2, None]},
+        serializer=serializer, id=42, offset=7, namespace="/chat",
+    )
+    frame = decode(data, serializer=serializer)
+    assert frame == Frame(
+        event="chat", data={"text": "hi", "n": [1, 2, None]},
+        id=42, offset=7, namespace="/chat",
+    )
 
 
-def test_decode_perl_smile():
-    frame = decode(from_hex("82a165a5736d696c65a16481a16e01"))
-    assert frame.event == "smile"
+def test_default_namespace_is_omitted():
+    for ns in ("", "/"):
+        raw = json.loads(encode("ping", None, serializer="json", namespace=ns))
+        assert "n" not in raw
+
+
+def test_null_payload_is_allowed_but_d_is_required():
+    assert decode(b'{"e":"ping","d":null}', serializer="json").data is None
+    with pytest.raises(ProtocolError):
+        decode(b'{"e":"ping"}', serializer="json")
+
+
+@pytest.mark.parametrize(
+    "hex_bytes, event, id_, offset",
+    [
+        ("82a165a5736d696c65a16481a16e01", "smile", None, None),
+        ("83a16481a16e01a269642aa165a5736d696c65", "smile", 42, None),
+        ("83a165a5736d696c65a16f07a16481a16e01", "smile", None, 7),
+    ],
+)
+def test_perl_fixtures(hex_bytes, event, id_, offset):
+    frame = decode(bytes.fromhex(hex_bytes))
+    assert frame.event == event
     assert frame.data == {"n": 1}
+    assert frame.id == id_
+    assert frame.offset == offset
 
 
-def test_decode_perl_smile_id():
-    frame = decode(from_hex("83a16481a16e01a269642aa165a5736d696c65"))
-    assert frame.event == "smile"
-    assert frame.id == 42
+def test_decimal_strings_from_perl():
+    frame = decode(b'{"e":"ping","d":{},"id":"0007","o":"3"}', serializer="json")
+    assert frame.id == 7
+    assert frame.offset == 3
 
 
-def test_decode_perl_smile_offset():
-    frame = decode(from_hex("83a165a5736d696c65a16f07a16481a16e01"))
-    assert frame.event == "smile"
-    assert frame.offset == 7
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"",
+        b"\xff\xff\xff",
+        b"[1,2,3]",
+        b'{"d":1}',
+        b'{"e":"bad name","d":1}',
+        b'{"e":"ping","d":1,"id":"x"}',
+        b'{"e":"ping","d":1,"id":true}',
+        b'{"e":"ping","d":1,"id":1.5}',
+        b'{"e":"ping","d":1,"id":-1}',
+        b'{"e":"ping","d":1,"o":-1}',
+        b'{"e":"ping","d":1,"id":9223372036854775808}',
+        b'{"e":"ping","d":1,"n":"chat"}',
+        b'{"e":"ping","d":NaN}',
+    ],
+)
+def test_json_rejects(raw):
+    with pytest.raises(ProtocolError):
+        decode(raw, serializer="json")
 
 
-def test_decode_perl_chat():
-    frame = decode(from_hex("82a16481a474657874a568656c6c6fa165a463686174"))
-    assert frame.event == "chat"
-    assert frame.data == {"text": "hello"}
-
-
-def test_decode_perl_nsp():
-    frame = decode(from_hex("82a165aa6e73703a737769746368a16481a46e616d65a52f63686174"))
-    assert frame.event == "nsp:switch"
-    assert frame.data == {"name": "/chat"}
-
-
-def test_round_trip():
-    data = encode("chat", {"text": "hi"}, id=42, offset=7, namespace="/chat")
-    frame = decode(data)
-    assert frame.event == "chat"
-    assert frame.id == 42
-    assert frame.offset == 7
-    assert frame.namespace == "/chat"
-    assert frame.data == {"text": "hi"}
-
-
-def test_round_trip_json():
-    data = encode("chat", {"text": "hi"}, serializer="json")
-    frame = decode(data, serializer="json")
-    assert frame.event == "chat"
-    assert frame.data == {"text": "hi"}
-
-
-def test_decode_rejects_garbage():
+def test_msgpack_rejects_non_map_and_garbage():
+    with pytest.raises(ProtocolError):
+        decode(msgpack.packb(["ping", {}]))
     with pytest.raises(ProtocolError):
         decode(b"\xff\xff\xff")
-
-
-def test_decode_rejects_empty():
     with pytest.raises(ProtocolError):
-        decode(b"")
+        decode(msgpack.packb({"e": "ping", "d": 1}) + b"extra")
 
 
-def test_decode_rejects_non_map():
+def test_size_limit():
+    big = encode("ping", "x" * 200, serializer="json")
     with pytest.raises(ProtocolError):
-        decode(b"\x93\x01\x02\x03")
+        decode(big, serializer="json", max_bytes=100)
+    assert decode(big, serializer="json", max_bytes=DEFAULT_MAX_BYTES).event == "ping"
 
 
-def test_valid_event_name():
-    for s in ("smile", "chat.message", "ns:evt", "a-b_c.1:2"):
-        assert valid_event_name(s)
-    for s in ("", "bad\n", "with space", "ünïcode"):
-        assert not valid_event_name(s)
-
-
-def test_valid_namespace_name():
-    assert valid_namespace_name("/chat")
-    assert valid_namespace_name("/a/b")
-    assert not valid_namespace_name("chat")
-    assert not valid_namespace_name("")
-
-
-def test_encode_rejects_bad_names():
+def test_deeply_nested_input_is_a_protocol_error_not_a_crash():
+    deep = b"[" * 5000 + b"]" * 5000
     with pytest.raises(ProtocolError):
-        encode("", {})
+        decode(deep, serializer="json")
+
+
+def test_encode_validates():
     with pytest.raises(ProtocolError):
-        encode("bad\n", {})
+        encode("bad name", 1)
+    with pytest.raises(ProtocolError):
+        encode("ping", 1, id=-1)
+    with pytest.raises(ProtocolError):
+        encode("ping", 1, id=True)
+    with pytest.raises(ProtocolError):
+        encode("ping", 1, offset=-1)
+    with pytest.raises(ProtocolError):
+        encode("ping", 1, namespace="chat")
+    with pytest.raises(ProtocolError):
+        encode("ping", 1, serializer="xml")
+
+
+def test_unserializable_payloads_raise_protocol_error():
+    with pytest.raises(ProtocolError):
+        encode("ping", object())
+    with pytest.raises(ProtocolError):
+        encode("ping", b"bytes", serializer="json")
+    with pytest.raises(ProtocolError):
+        encode("ping", float("nan"), serializer="json")
+
+
+def test_to_int():
+    for value in (7, "7", "0007"):
+        assert to_int(value) == 7
+    for value in (None, "", "abc", "-1", 1.5, True, False, [], {}):
+        assert to_int(value) is None
+
+
+def test_validators():
+    assert valid_event_name("a-b_c.1:2")
+    for name in ("", "bad\n", "with space", "ünïcode", "x" * 65, 5, None):
+        assert not valid_event_name(name)
+    assert valid_namespace_name("/") and valid_namespace_name("/chat/room-1")
+    for name in ("", "chat", "/bad name", "/" + "x" * 64, None):
+        assert not valid_namespace_name(name)
+    assert valid_id(0) and valid_id(2**63 - 1)
+    assert not valid_id(-1) and not valid_id(2**63) and not valid_id(True)
+    assert valid_offset(0) and not valid_offset(-1) and not valid_offset(False)

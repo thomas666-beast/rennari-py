@@ -1,0 +1,2 @@
+__REQUIREMENT__
+PyYAML>=6.0

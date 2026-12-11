@@ -1,3 +1,4 @@
+
 import json
 import re
 from dataclasses import dataclass
@@ -6,6 +7,7 @@ from typing import Any, Optional
 import msgpack
 
 DEFAULT_MAX_BYTES = 64 * 1024
+MAX_INT64 = 2**63 - 1
 
 _EVENT_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _NSP_RE = re.compile(r"/[A-Za-z0-9_.:/-]{0,63}")
@@ -13,20 +15,33 @@ _ID_RE = re.compile(r"[0-9]{1,20}")
 _OFFSET_RE = re.compile(r"[0-9]+")
 
 
-def valid_event_name(name: str) -> bool:
+def valid_event_name(name: Any) -> bool:
     return isinstance(name, str) and bool(_EVENT_RE.fullmatch(name))
 
 
-def valid_namespace_name(name: str) -> bool:
+def valid_namespace_name(name: Any) -> bool:
     return isinstance(name, str) and bool(_NSP_RE.fullmatch(name))
 
 
-def valid_id(value: int) -> bool:
-    return isinstance(value, int) and value >= 0 and bool(_ID_RE.fullmatch(str(value)))
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
-def valid_offset(value: int) -> bool:
-    return isinstance(value, int) and value >= 0 and bool(_OFFSET_RE.fullmatch(str(value)))
+def valid_id(value: Any) -> bool:
+    return _is_int(value) and 0 <= value <= MAX_INT64 and bool(_ID_RE.fullmatch(str(value)))
+
+
+def valid_offset(value: Any) -> bool:
+    return _is_int(value) and 0 <= value <= MAX_INT64 and bool(_OFFSET_RE.fullmatch(str(value)))
+
+
+def to_int(value: Any) -> Optional[int]:
+    if _is_int(value):
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        return int(value)
+    return None
+
 
 @dataclass
 class Frame:
@@ -41,7 +56,7 @@ class ProtocolError(Exception):
     pass
 
 
-def _check_serializer(serializer: Optional[str]) -> str:
+def _check_serializer(serializer):
     if serializer is None:
         return "msgpack"
     if serializer not in ("msgpack", "json"):
@@ -49,19 +64,10 @@ def _check_serializer(serializer: Optional[str]) -> str:
     return serializer
 
 
-def encode(
-    event: str,
-    payload: Any,
-    *,
-    serializer: Optional[str] = None,
-    id: Optional[int] = None,
-    offset: Optional[int] = None,
-    namespace: str = "",
-) -> bytes:
+def encode(event, payload, *, serializer=None, id=None, offset=None, namespace=""):
     if not valid_event_name(event):
         raise ProtocolError("encode: invalid event name")
     serializer = _check_serializer(serializer)
-
     frame: dict = {"e": event, "d": payload}
     if id is not None:
         if not valid_id(id):
@@ -75,61 +81,51 @@ def encode(
         if not valid_namespace_name(namespace):
             raise ProtocolError("encode: invalid namespace")
         frame["n"] = namespace
+    try:
+        if serializer == "json":
+            return json.dumps(frame, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return msgpack.packb(frame, use_bin_type=True)
+    except (TypeError, ValueError, OverflowError) as e:
+        raise ProtocolError(f"encode: payload cannot be serialized: {e}") from e
 
-    if serializer == "json":
-        return json.dumps(frame, separators=(",", ":")).encode("utf-8")
-    return msgpack.packb(frame, use_bin_type=True)
+
+def _reject_constant(name):
+    raise ValueError(f"invalid JSON constant {name}")
 
 
-def decode(
-    data: bytes,
-    *,
-    serializer: Optional[str] = None,
-    max_bytes: int = DEFAULT_MAX_BYTES,
-) -> Frame:
+def decode(data, *, serializer=None, max_bytes=DEFAULT_MAX_BYTES):
     if not data:
         raise ProtocolError("decode: empty input")
-
     serializer = _check_serializer(serializer)
     if len(data) > max_bytes:
         raise ProtocolError("decode: frame exceeds max_bytes")
-
     try:
         if serializer == "json":
-            raw = json.loads(data)
+            raw = json.loads(data, parse_constant=_reject_constant)
         else:
             raw = msgpack.unpackb(data, raw=False)
     except Exception as e:
         raise ProtocolError(f"decode: {e}") from e
-
     if not isinstance(raw, dict):
         raise ProtocolError("decode: not a map")
-
     event = raw.get("e")
     if not valid_event_name(event):
         raise ProtocolError("decode: invalid event name")
-
     if "d" not in raw:
         raise ProtocolError("decode: missing d")
-
     frame = Frame(event=event, data=raw["d"])
-
     if "id" in raw:
-        id_val = raw["id"]
-        if not isinstance(id_val, int) or not valid_id(id_val):
+        v = to_int(raw["id"])
+        if v is None or not valid_id(v):
             raise ProtocolError("decode: invalid id")
-        frame.id = id_val
-
+        frame.id = v
     if "o" in raw:
-        off_val = raw["o"]
-        if not isinstance(off_val, int) or not valid_offset(off_val):
+        v = to_int(raw["o"])
+        if v is None or not valid_offset(v):
             raise ProtocolError("decode: invalid offset")
-        frame.offset = off_val
-
+        frame.offset = v
     if "n" in raw:
-        nsp_val = raw["n"]
-        if not valid_namespace_name(nsp_val):
+        if not valid_namespace_name(raw["n"]):
             raise ProtocolError("decode: invalid namespace")
-        frame.namespace = nsp_val
-
+        frame.namespace = raw["n"]
     return frame
