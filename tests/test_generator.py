@@ -136,8 +136,8 @@ def test_sources_write_the_requirement(tmp_path):
     path_project = generate(LITE, "p", Source(SOURCE_PATH, str(checkout)), str(tmp_path))
     assert "rennari @ file://" in (path_project / "requirements.txt").read_text()
 
-    pinned = generate(LITE, "v", Source(SOURCE_VERSION, "0.1.0"), str(tmp_path))
-    assert "rennari==0.1.0" in (pinned / "requirements.txt").read_text()
+    pinned = generate(LITE, "v", Source(SOURCE_VERSION, "0.2.0"), str(tmp_path))
+    assert "rennari==0.2.0" in (pinned / "requirements.txt").read_text()
 
     default = generate(LITE, "d", None, str(tmp_path))
     assert (default / "requirements.txt").read_text().splitlines()[0] == "rennari"
